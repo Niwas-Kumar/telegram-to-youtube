@@ -22,6 +22,7 @@ Run
   python tg_to_youtube.py --retry-failed  put failed videos back in the queue
   python tg_to_youtube.py --export        write render_secret.json to move the app to Render
                                           (see DEPLOY_RENDER.md)
+  python tg_to_youtube.py --from-render   run here again with the history from Render
 
 Keep .env, tg.session, token.json, client_secret.json and render_secret.json private.
 """
@@ -29,6 +30,7 @@ import asyncio
 import base64
 import hmac
 import http.client
+import io
 import json
 import logging
 import logging.handlers
@@ -62,7 +64,7 @@ from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
 from googleapiclient.http import MediaFileUpload, MediaInMemoryUpload
 from telethon import TelegramClient, events
-from telethon.errors import ChannelPrivateError, FloodWaitError, RPCError
+from telethon.errors import AuthKeyDuplicatedError, ChannelPrivateError, FloodWaitError, RPCError
 from telethon.sessions import SQLiteSession, StringSession
 
 # ---------------------------------------------------------------- settings
@@ -147,6 +149,11 @@ AI_PICTURES = 10
 CLOUD = bool(os.environ.get("RENDER"))  # set by Render on its servers
 SEED = Path("/etc/secrets/render_secret.json")  # made by --export
 MOVED = Path("moved_to_render.txt")
+# A free service on Render has no disk. There the history is kept as a file in the owner's
+# "Saved Messages" in Telegram. With a disk, DATA_DIR says where it is.
+NO_DISK = CLOUD and not os.environ.get("DATA_DIR")
+HISTORY_NAME = "tg2yt_history.json"
+COPY_ID = secrets.token_hex(8)  # tells two running copies apart
 IST = timezone(timedelta(hours=5, minutes=30), "IST")  # Asia/Kolkata, no DST
 UPLOADED = Path("uploaded.json")
 DAILY = Path("daily_uploads.json")
@@ -450,6 +457,8 @@ def make_text(item):
 
 def run_tool(args, timeout=120, cwd=None):
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    if CLOUD:  # a tenth of a processor: be patient, and let the rest of the app go first
+        args, timeout = ["nice", "-n", "19", *args], timeout * 15
     return subprocess.run(args, capture_output=True, timeout=timeout, creationflags=flags, cwd=cwd)
 
 
@@ -489,16 +498,19 @@ def save_thumbnail(path):
 def reshape(path, size):
     """Fit the whole picture into the new shape on a blurred background. Returns the new file."""
     width, height = size
+    if CLOUD:  # a small server needs a third of the time for 720p
+        width, height = width * 2 // 3, height * 2 // 3
     part = path.with_suffix(".part")
     done = run_tool([
-        "ffmpeg", "-v", "error", "-y", "-i", str(path), "-filter_complex",
+        "ffmpeg", "-v", "error", "-y", *(["-threads", "1", "-filter_complex_threads", "1"] if CLOUD else []),
+        "-i", str(path), "-filter_complex",
         # The background is blurred while tiny, which is fast on a small server.
         f"[0:v]split[a][b];[a]scale={width // 8}:{height // 8}:force_original_aspect_ratio=increase,"
         f"crop={width // 8}:{height // 8},gblur=sigma=5,scale={width}:{height},eq=brightness=-0.12[back];"
         f"[b]scale={width}:{height}:force_original_aspect_ratio=decrease:force_divisible_by=2[front];"
         "[back][front]overlay=(W-w)/2:(H-h)/2,setsar=1,format=yuv420p[v]",
-        "-map", "[v]", "-map", "0:a:0?", "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
-        *(["-threads", "2"] if CLOUD else []), "-c:a", "aac", "-b:a", "160k",
+        "-map", "[v]", "-map", "0:a:0?", "-c:v", "libx264", "-preset", "superfast" if CLOUD else "veryfast",
+        "-crf", "20", *(["-threads", "1"] if CLOUD else []), "-c:a", "aac", "-b:a", "160k",
         "-movflags", "+faststart", "-f", "mp4", str(part)], timeout=7200)
     if done.returncode or not part.exists():
         part.unlink(missing_ok=True)
@@ -797,6 +809,20 @@ def upload_request(creds, path, title, description, tags):
     return request, media
 
 
+def finished_upload(creds, uri, size):
+    """What YouTube says about an upload whose file is gone: the video if everything
+    had arrived, or None if it had not. An unfinished upload never becomes a video."""
+    http = build("youtube", "v3", credentials=creds, cache_discovery=False)._http
+    reply, content = http.request(uri, "PUT", headers={"Content-Range": f"bytes */{size or '*'}",
+                                                       "Content-Length": "0"})
+    code = int(reply.status)
+    if code in (200, 201):
+        return json.loads(content)
+    if code in (308, 404, 410):
+        return None
+    raise RetryLater(f"YouTube cannot say yet whether an upload had finished ({code})")
+
+
 def send_thumbnail(creds, video_id, picture):
     build("youtube", "v3", credentials=creds, cache_discovery=False).thumbnails().set(
         videoId=video_id, media_body=MediaInMemoryUpload(picture, mimetype="image/jpeg")).execute()
@@ -839,8 +865,15 @@ class App:
         self.wake = asyncio.Event()
         self.scanned = False
         self.running = False
+        self.starting = False   # on Render: the history has not been read yet
         self.uploading = None   # key of the video being uploaded
         self.problems = {}      # "Telegram" or "YouTube" -> what is wrong now
+        self.changed = asyncio.Event()  # a button was used, so save the history soon
+        self.saving = asyncio.Lock()
+        self.saved_text, self.saved_ids, self.saved_session = None, [], None
+        self.load()
+
+    def load(self):
         uploaded = load_json(UPLOADED, {})
         if isinstance(uploaded, list):  # format of the first version of this script
             uploaded = {key: {} for key in uploaded}
@@ -854,6 +887,99 @@ class App:
     def save_queue(self):
         save_json(PENDING, {"last_message_id": self.last_id, "paused": self.paused,
                             "videos": self.queue})
+
+    # ---- history in Telegram, for a server without a disk
+
+    async def save_history(self):
+        """Keep a copy in "Saved Messages". The old copy is deleted only after the new one is there."""
+        if not NO_DISK or self.starting:
+            return
+        async with self.saving:
+            data = {"uploaded": self.uploaded, "daily": self.daily, "pending": {
+                "last_message_id": self.last_id, "paused": self.paused, "videos": self.queue}}
+            text = json.dumps(data, ensure_ascii=False)
+            if text == self.saved_text:
+                return
+            file = io.BytesIO(json.dumps({"saved": datetime.now(IST).isoformat(), **data},
+                                         ensure_ascii=False).encode())
+            file.name = HISTORY_NAME
+            new = await self.tg.send_file("me", file, force_document=True, silent=True, caption=(
+                "Upload history of the YouTube app. Do not delete: without it, videos are published twice."))
+            old, self.saved_ids, self.saved_text = self.saved_ids, [new.id], text
+            if old:
+                try:
+                    await self.tg.delete_messages("me", old)
+                except Exception as e:
+                    self.saved_ids += old  # next time
+                    log.warning("An old history file could not be deleted: %r", e)
+
+    async def read_history(self):
+        """The newest copy in "Saved Messages", or None."""
+        found = {}
+        async for m in self.tg.iter_messages("me", search=HISTORY_NAME, limit=20):
+            found[m.id] = m
+        async for m in self.tg.iter_messages("me", limit=200):  # the search can lag behind
+            found[m.id] = m
+        files = [m for _, m in sorted(found.items()) if m.file and m.file.name == HISTORY_NAME]
+        self.saved_ids = [m.id for m in files]
+        return json.loads(await files[-1].download_media(file=bytes)) if files else None
+
+    async def restore_history(self, exported=None):
+        """Take over the saved history. Nothing may be uploaded before this has worked."""
+        while True:
+            try:
+                saved = await self.read_history()
+                break
+            except ValueError:
+                raise SystemExit(f"{HISTORY_NAME} in Telegram's Saved Messages is damaged.")
+            except (RPCError, *NETWORK_ERRORS) as e:
+                if isinstance(e, AuthKeyDuplicatedError):
+                    raise
+                log.warning("The history in Telegram cannot be read yet, trying again: %r", e)
+                await asyncio.sleep(getattr(e, "seconds", 30) + 1)
+        if saved is None:
+            age = datetime.now(IST) - datetime.fromisoformat(exported) if exported else timedelta(0)
+            if age > timedelta(days=3):
+                raise SystemExit(f"{HISTORY_NAME} was not found in Telegram's Saved Messages. Starting without it "
+                                 "could publish videos twice. Run --export on your computer again and put the "
+                                 "new render_secret.json on Render.")
+            return log.info("No history in Telegram yet. Starting with the exported one.")
+        # Nothing that either side knows as uploaded may be uploaded again.
+        save_json(UPLOADED, {**self.uploaded, **saved["uploaded"]})
+        if not exported or saved["saved"] > exported:
+            for v in saved["pending"]["videos"]:  # the files were on the old server
+                v.update(path=None, made=False, status="queued" if v["status"] == "downloaded" else v["status"])
+            save_json(PENDING, saved["pending"])
+            save_json(DAILY, saved["daily"])
+        self.load()
+        log.info("History read from Telegram: %s published, %s in the queue.", len(self.uploaded), len(self.queue))
+
+    async def history_loop(self):
+        while NO_DISK:
+            try:
+                await asyncio.wait_for(self.changed.wait(), 60)
+            except asyncio.TimeoutError:
+                pass
+            self.changed.clear()
+            try:
+                await self.save_history()
+                self.problems.pop("History", None)
+            except Exception as e:
+                self.problems["History"] = f"The history cannot be saved in Telegram, trying again: {e!r}"
+                log.warning(self.problems["History"])
+                await asyncio.sleep(getattr(e, "seconds", 0))
+
+    async def settle_upload(self, item):
+        """The file is gone, for example after a restart on Render. Did its upload finish?"""
+        done = await asyncio.to_thread(finished_upload, self.creds, item["session_uri"], item.get("upload_size"))
+        if done:
+            log.info("The upload of message %s had finished before the restart.", item["message_id"])
+            day, slot = item.get("slot") or [f"{datetime.now(IST):%Y-%m-%d}", "restart"]
+            self.record(item, day, slot, make_text(item)[0], done)
+        else:
+            log.info("The upload of message %s had not finished. It starts again.", item["message_id"])
+            item["session_uri"] = None
+            self.save_queue()
 
     def with_status(self, status):
         return [v for v in self.queue if v["status"] == status]
@@ -923,13 +1049,13 @@ class App:
 
     def next_download(self):
         """The video to download now, or None if enough are ready."""
-        waiting = self.in_order("queued")
+        waiting = [v for v in self.in_order("queued") if not v["session_uri"]]
         if not waiting:
             return None
         best = self.rank(waiting[0])
         # Videos without a good title must not take the places of better ones.
         ready = sum(1 for v in self.with_status("downloaded") if self.rank(v) <= best)
-        if ready >= DOWNLOAD_AHEAD:
+        if ready >= (3 if NO_DISK else DOWNLOAD_AHEAD):  # every restart there loses them
             return None
         if ready < 3:  # small ones first, so one huge file cannot leave a slot without a good video
             return min((v for v in waiting if self.rank(v) == best), key=lambda v: v["size"])
@@ -1255,6 +1381,13 @@ class App:
         errors, shown, response = 0, 0, None
         try:
             while response is None:
+                if NO_DISK and request.resumable_uri and self.saved_session != request.resumable_uri:
+                    # After a restart only this address can tell whether the video had arrived.
+                    try:
+                        await self.save_history()
+                    except Exception as e:
+                        raise RetryLater(f"the history cannot be saved in Telegram: {e!r}")
+                    self.saved_session = request.resumable_uri
                 try:
                     # No num_retries here: the library's own retry does not rewind the file.
                     status, response = await asyncio.to_thread(request.next_chunk)
@@ -1350,6 +1483,8 @@ class App:
             if item["status"] != "downloaded":  # removed on the dashboard meanwhile
                 continue
             self.uploading = item["key"]
+            if not item["session_uri"]:
+                item.update(slot=[day, slot], upload_size=Path(item["path"]).stat().st_size)
             try:
                 if not item["session_uri"]:
                     await self.update_thumbnail(item)  # the title may have changed
@@ -1383,6 +1518,7 @@ class App:
                 return False
             else:
                 self.record(item, day, slot, title, response)
+                self.changed.set()
                 if picture:
                     await self.add_thumbnail(response["id"], picture)
                 return True
@@ -1392,6 +1528,19 @@ class App:
     async def upload_loop(self):
         tries = 0
         while True:
+            lost = next((v for v in self.queue if v["session_uri"] and v["status"] in ("queued", "downloaded")
+                         and not (v["path"] and Path(v["path"]).exists())), None)
+            if lost:
+                try:
+                    await self.settle_upload(lost)
+                    self.changed.set()
+                    continue
+                except Exception as e:
+                    log.warning("Waiting to hear whether an upload had finished: %r", e)
+                    self.problems["YouTube"] = f"Waiting to hear whether an upload had finished: {e}"
+                    await asyncio.sleep(min(30 * 2 ** tries, 300))
+                    tries += 1
+                    continue
             due = None if self.paused else self.due_slot(datetime.now(IST))
             if due and not await self.run_slot(*due):
                 await asyncio.sleep(min(30 * 2 ** tries, 300))
@@ -1435,7 +1584,7 @@ class App:
                  len(self.with_status("queued") + self.with_status("downloaded")), ", ".join(SLOTS))
         self.running = True
         await asyncio.gather(self.monitor_loop(), self.download_loop(), self.prepare_loop(), self.upload_loop(),
-                             self.ping_loop())
+                             self.ping_loop(), self.history_loop())
 
     async def on_message(self, event):
         self.wake.set()
@@ -1516,7 +1665,7 @@ class App:
                      for u in self.uploaded.values() if u.get("video_id")
                      for at in [datetime.fromisoformat(u["uploaded_at"])]]
         return {
-            "cloud": CLOUD, "running": self.running, "paused": self.paused, "privacy": PRIVACY,
+            "cloud": CLOUD, "starting": self.starting, "running": self.running, "paused": self.paused, "privacy": PRIVACY,
             "problems": self.problems, "minute": now.hour * 60 + now.minute, "clock": clock(now),
             "today": self.uploads_on(today), "limit": MAX_PER_DAY, "total": len(self.uploaded),
             "slots": slots, "queue": queue,
@@ -1529,6 +1678,9 @@ class App:
 
     def dashboard_action(self, action, key=None, title=""):
         """Do what a dashboard button asks. Returns an error text, or None."""
+        if self.starting:
+            return "The app is still starting. Try again in a few minutes."
+        self.changed.set()
         if action in ("pause", "resume"):
             self.paused = action == "pause"
             log.info("Uploads %sd on the dashboard.", action)
@@ -1626,7 +1778,7 @@ def start_dashboard(app, loop):
 
         def do_GET(self):
             if self.path == "/health":  # Render asks this to see whether the app is alive
-                return self.reply(200, {"ok": True})
+                return self.reply(200, {"ok": True, "copy": COPY_ID})
             if not self.allowed():
                 return
             picture = re.fullmatch(r"/picture/(\d+)(\?\d+)?", self.path)
@@ -1705,13 +1857,15 @@ def export_for_render():
     names = ("TG_API_ID", "TG_API_HASH", "TG_CHANNEL")
     env = {**{n: os.environ[n] for n in names}, "GEMINI_API_KEY": find_ai_key(load_env()),
            "DASHBOARD_PASSWORD": secrets.token_urlsafe(18)}
+    if not env["GEMINI_API_KEY"]:
+        raise SystemExit("There is no Gemini key in .env. Nothing would be uploaded without it.")
     save_json(Path("render_secret.json"), {
         "made": datetime.now(IST).isoformat(), "env": env, "telegram": telegram,
         "token": json.loads(Path("token.json").read_text(encoding="utf-8")), "uploaded": app.uploaded,
         "pending": {"last_message_id": app.last_id, "paused": app.paused, "videos": videos}})
     # Two running copies would publish everything twice and Telegram would end both logins.
-    MOVED.write_text("The app was exported for Render. Delete this file to run it on this computer again, "
-                     "but only after stopping it on Render.\n", encoding="utf-8")
+    MOVED.write_text("The app was exported for Render. To run it on this computer again, stop it on "
+                     "Render first, then start: python tg_to_youtube.py --from-render\n", encoding="utf-8")
     print("Created render_secret.json. It contains your logins: never share it or put it on GitHub.\n"
           f"Dashboard password on Render: {env['DASHBOARD_PASSWORD']}\n"
           "The app will not start on this computer any more. Next steps: DEPLOY_RENDER.md")
@@ -1724,6 +1878,7 @@ def import_on_render():
     seed = json.loads(SEED.read_text(encoding="utf-8"))
     for name, value in seed["env"].items():
         os.environ.setdefault(name, value)
+    os.environ["EXPORTED"] = seed["made"]
     done = Path("imported.txt")
     if not done.exists() or done.read_text() != seed["made"]:  # new logins replace old ones
         telegram = StringSession(seed["telegram"])
@@ -1747,8 +1902,34 @@ def find_ai_key(values):
     return next((v for v in values if re.fullmatch(r"(AIza|AQ\.)[\w.-]{20,}", v)), "")
 
 
+async def wait_for_old_copy():
+    """During an update Render runs the old and the new copy together for a while. Telegram ends
+    the login when it is used from two places, so wait until the old one has been stopped."""
+    address = f"https://{os.environ.get('RENDER_EXTERNAL_HOSTNAME')}/health"
+
+    def answering_copy():
+        with urllib.request.urlopen(address, timeout=60) as reply:
+            return json.load(reply).get("copy")
+
+    log.info("Waiting until the old copy of the app has stopped.")
+    while True:
+        try:
+            if await asyncio.to_thread(answering_copy) == COPY_ID:
+                break
+        except (OSError, ValueError, http.client.HTTPException):
+            pass  # not reachable yet
+        await asyncio.sleep(10)
+    # Visitors now reach this copy. Render stops the old one one to two minutes later.
+    await asyncio.sleep(180)
+
+
 async def start(channel, creds, ai_key):
-    tg = TelegramClient("tg", int(os.environ["TG_API_ID"]), os.environ["TG_API_HASH"],
+    app = App(channel, creds, None, ai_key)
+    if NO_DISK:
+        app.starting = True
+        start_dashboard(app, asyncio.get_running_loop())  # Render waits for its answer
+        await wait_for_old_copy()
+    tg = app.tg = TelegramClient("tg", int(os.environ["TG_API_ID"]), os.environ["TG_API_HASH"],
                         connection_retries=None, retry_delay=10)
     if CLOUD:
         await tg.connect()
@@ -1757,20 +1938,28 @@ async def start(channel, creds, ai_key):
                              "--export and put the new render_secret.json on Render.")
     else:
         await tg.start()
-    app = App(channel, creds, tg, ai_key)
-    start_dashboard(app, asyncio.get_running_loop())
     try:
+        if NO_DISK or "--from-render" in sys.argv:
+            await app.restore_history(os.environ.get("EXPORTED"))
+            app.starting = False
+            app.changed.set()
+        if not NO_DISK:
+            start_dashboard(app, asyncio.get_running_loop())
         await app.run()
     finally:
+        try:
+            await asyncio.wait_for(app.save_history(), 20)
+        except Exception as e:
+            log.warning("The history was not saved while stopping: %r", e)
         await tg.disconnect()
 
 
 def main():
     folder = os.environ.get("DATA_DIR") or Path(__file__).resolve().parent
-    if CLOUD and not os.path.ismount(folder):
+    if CLOUD and not NO_DISK and not os.path.ismount(folder):
         # Without a disk every restart forgets the history and publishes the same videos again.
-        raise SystemExit("There is no disk on Render at DATA_DIR. The app does not start without one, because "
-                         "it would forget what it has uploaded. See DEPLOY_RENDER.md.")
+        raise SystemExit("There is no disk on Render at DATA_DIR. Add one, or remove DATA_DIR to keep the "
+                         "history in Telegram. See DEPLOY_RENDER.md.")
     os.chdir(folder)
     for stream in (sys.stdout, sys.stderr):
         if stream:
@@ -1789,6 +1978,8 @@ def main():
         return print(f"{len(app.with_status('queued'))} videos are waiting for download.")
     if "--export" in sys.argv and not missing:
         return export_for_render()
+    if "--from-render" in sys.argv:
+        MOVED.unlink(missing_ok=True)
     if MOVED.exists() and "--dashboard" not in sys.argv:
         raise SystemExit(MOVED.read_text(encoding="utf-8"))
     if missing and "--dashboard" not in sys.argv:
@@ -1816,6 +2007,9 @@ def main():
     signal.signal(signal.SIGTERM, signal.default_int_handler)  # Render stops the app this way
     try:
         asyncio.run(start(channel, youtube_login(), ai_key))
+    except AuthKeyDuplicatedError:
+        raise SystemExit("Telegram ended the login because it was used in two places at once. Log in on your "
+                         "computer again, run --export and put the new render_secret.json on Render.")
     except KeyboardInterrupt:
         print("Stopped. The queue is saved.")
     finally:

@@ -235,7 +235,8 @@ function videoRow(v) {
 function render(s) {
   const first = s.queue[0];
   let headline, sub = "";
-  if (!s.running) [headline, sub] = ["The app is not running", "Nothing is downloaded or uploaded now. " + (s.cloud ? "See the logs on Render." : "Start it with: python tg_to_youtube.py")];
+  if (s.starting) [headline, sub] = ["The app is starting", "It reads its history first. This takes about five minutes after an update."];
+  else if (!s.running) [headline, sub] = ["The app is not running", "Nothing is downloaded or uploaded now. " + (s.cloud ? "See the logs on Render." : "Start it with: python tg_to_youtube.py")];
   else if (s.paused) [headline, sub] = ["Uploads are paused", "New videos are still collected. Resume to use the next slot."];
   else if (!first) [headline, sub] = ["No videos are waiting", "Post a video in the Telegram group and it appears here."];
   else if (first.uploading) [headline, sub] = ["Uploading now", first.title];

@@ -68,8 +68,29 @@ class FakeMessage:
 class FakeTelegram:
     def __init__(self, *messages):
         self.messages = {m.id: m for m in messages}
+        self.saved, self.sent = {}, 0  # "Saved Messages"
 
-    async def iter_messages(self, entity, limit=None, min_id=0, reverse=False):
+    async def send_file(self, entity, file, **kwargs):
+        assert entity == "me"
+        self.sent += 1
+        data = file.read()
+
+        async def download_media(file):
+            return data
+        self.saved[self.sent] = types.SimpleNamespace(
+            id=self.sent, file=types.SimpleNamespace(name=file.name), download_media=download_media)
+        return self.saved[self.sent]
+
+    async def delete_messages(self, entity, ids):
+        assert entity == "me"
+        for id in ids:
+            del self.saved[id]
+
+    async def iter_messages(self, entity, limit=None, min_id=0, reverse=False, search=None):
+        if entity == "me":
+            for m in reversed([] if search else list(self.saved.values())):  # the search lags behind
+                yield m
+            return
         found = sorted((m for m in self.messages.values() if m.id > min_id),
                        key=lambda m: m.id, reverse=not reverse)
         for m in found[:limit]:
@@ -102,6 +123,8 @@ class FakeYouTube:
             return self.reply(200, location=sid)
         session = self.sessions[uri]
         asking = headers["content-range"].startswith("bytes */")
+        if asking and self.fail and self.fail[0][0] == "ask":
+            return self.act(self.fail.pop(0))
         if not asking:
             step = self.fail.pop(0) if self.fail and self.fail[0][0] == "chunk" else None
             data = body.read() if hasattr(body, "read") else body
@@ -508,6 +531,182 @@ class RuleTests(Base):
             self.assertEqual(t.other_channels(found), ["Live Cities", "unknown channel"])
 
 
+class PowerCut(BaseException):
+    pass
+
+
+class FreeRenderTests(Base):
+    """A server without a disk: every restart begins with the exported files."""
+
+    def setUp(self):
+        super().setUp()
+        for patch in (mock.patch.object(t, "NO_DISK", True),):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    async def restarted(self, tg, exported=None):
+        """The same Telegram account, but all files are as they were on the first day."""
+        for file in list(Path(".").glob("*.json")) + list(t.DOWNLOADS.iterdir()):
+            file.unlink()
+        app = t.App("grp", None, tg, "k")
+        await app.restore_history(exported)
+        return app
+
+    async def first(self, *messages):
+        app = await self.filled(*messages)
+        await app.save_history()
+        return app
+
+    async def test_history_queue_and_choices_survive_a_restart(self):
+        app = await self.first(*[FakeMessage(i, f"Title {i}") for i in (1, 2, 3)])
+        app.dashboard_action("remove", "grp:2")
+        await app.run_slot("2026-01-01", "06:00")
+        await app.save_history()
+        self.assertEqual(len(app.tg.saved), 1)  # only the newest copy stays
+        sent = app.tg.sent
+        await app.save_history()
+        self.assertEqual(app.tg.sent, sent)  # nothing new, nothing sent
+        app = await self.restarted(app.tg)
+        self.assertEqual(list(app.uploaded), ["grp:1"])
+        self.assertEqual([(v["message_id"], v["status"], v["path"]) for v in app.queue],
+                         [(2, "cancelled", None), (3, "queued", None)])
+        self.assertIsNone(app.due_slot(datetime(2026, 1, 1, 6, 10, tzinfo=t.IST)))
+        await app.scan()
+        self.assertEqual(len(app.queue), 2)
+
+    async def cut_power_while_uploading(self, app, finished):
+        original = self.yt.request
+
+        def request(*args, **kwargs):
+            result = original(*args, **kwargs)
+            if self.yt.videos if finished else self.yt.sessions and list(self.yt.sessions.values())[0]["data"]:
+                if finished or len(app.tg.saved) and "upload.invalid" in str(app.queue[0]["session_uri"]):
+                    raise PowerCut
+            return result
+
+        with mock.patch.object(self.yt, "request", request), self.assertRaises(PowerCut):
+            await app.run_slot("2026-01-01", "06:00")
+
+    async def upload_loop_until(self, app, done):
+        with mock.patch.object(app, "due_slot", lambda now: None):
+            loop = asyncio.create_task(app.upload_loop())
+            async with asyncio.timeout(15):
+                while not done():
+                    await asyncio.sleep(0)
+            loop.cancel()
+
+    async def test_restart_after_youtube_had_everything_does_not_upload_twice(self):
+        app = await self.first(FakeMessage(1, "a"))
+        await self.cut_power_while_uploading(app, finished=True)
+        app = await self.restarted(app.tg)
+        self.assertEqual(app.uploaded, {})
+        self.assertIsNone(app.next_download())  # not before YouTube has answered
+        self.yt.fail = [("ask", (503, "busy")), ("ask", ConnectionResetError())]
+        await self.upload_loop_until(app, lambda: app.uploaded)
+        self.assertEqual((len(self.yt.videos), app.queue), (1, []))
+        self.assertEqual(app.uploaded["grp:1"]["slot"], "06:00")
+        self.assertEqual(app.uploaded["grp:1"]["video_id"], "vid0")
+
+    async def test_restart_in_the_middle_of_an_upload_starts_it_again(self):
+        app = await self.first(FakeMessage(1, "a"))
+        await self.cut_power_while_uploading(app, finished=False)
+        app = await self.restarted(app.tg)
+        await self.upload_loop_until(app, lambda: not app.queue[0]["session_uri"])
+        self.assertEqual(self.yt.videos, [])
+        await app.download(app.next_download())
+        await self.prepared(app)
+        self.assertTrue(await app.run_slot("2026-01-01", "09:00"))
+        self.assertEqual(len(self.yt.videos), 1)
+
+    async def test_no_upload_can_finish_while_the_history_cannot_be_saved(self):
+        app = await self.first(FakeMessage(1, "a"))
+        with mock.patch.object(app.tg, "send_file", mock.AsyncMock(side_effect=ConnectionError)):
+            self.assertFalse(await app.run_slot("2026-01-01", "06:00"))
+            self.assertFalse(await app.run_slot("2026-01-01", "06:00"))
+        self.assertEqual(self.yt.videos, [])
+        self.assertTrue(await app.run_slot("2026-01-01", "06:00"))
+        self.assertEqual(len(self.yt.videos), 1)
+
+    async def test_a_lost_history_stops_the_app(self):
+        app = await self.first(FakeMessage(1, "a"))
+        app.tg.saved.clear()
+        long_ago = (datetime.now(t.IST) - timedelta(days=4)).isoformat()
+        with self.assertRaisesRegex(SystemExit, "not found"):
+            await self.restarted(app.tg, long_ago)
+        await self.restarted(app.tg, datetime.now(t.IST).isoformat())  # right after the export it is normal
+
+    async def test_a_new_export_never_forgets_uploads(self):
+        app = await self.first(FakeMessage(1, "a"), FakeMessage(2, "b"))
+        await app.run_slot("2026-01-01", "06:00")
+        await app.save_history()
+        for file in Path(".").glob("*.json"):
+            file.unlink()
+        t.save_json(t.UPLOADED, {"grp:9": {}})
+        t.save_json(t.PENDING, {"last_message_id": 1, "videos": [{**app.queue[0], "key": "grp:1"}, app.queue[0]]})
+        app = t.App("grp", None, app.tg, "k")
+        await app.restore_history((datetime.now(t.IST) + timedelta(minutes=1)).isoformat())
+        self.assertEqual(set(app.uploaded), {"grp:1", "grp:9"})
+        self.assertEqual([v["key"] for v in app.queue], ["grp:2"])
+
+    async def test_reading_waits_for_telegram(self):
+        app = await self.first(FakeMessage(1, "a"))
+        good = app.read_history
+        answers = [ConnectionError(), errors.FloodWaitError(None, 5), good]
+
+        async def read():
+            answer = answers.pop(0)
+            if isinstance(answer, Exception):
+                raise answer
+            return await answer()
+        with mock.patch.object(app, "read_history", read):
+            await app.restore_history()
+        self.assertEqual(answers, [])
+
+    async def test_buttons_wait_for_the_history(self):
+        app = await self.first(FakeMessage(1, "a"))
+        app.starting = True
+        self.assertIn("starting", app.dashboard_action("remove", "grp:1"))
+        app.dashboard_action("pause")
+        self.assertFalse(app.paused)
+
+    async def test_start_order_and_saving_when_render_stops_the_app(self):
+        steps, answers = [], ["old copy", "old copy", OSError(), t.COPY_ID]
+
+        def visit(address, timeout):
+            self.assertEqual(address, "https://x.onrender.com/health")
+            steps.append("visit")
+            answer = answers.pop(0)
+            if isinstance(answer, Exception):
+                raise answer
+            return io.BytesIO(json.dumps({"copy": answer}).encode())
+
+        tg = FakeTelegram(FakeMessage(1, "a"))
+        tg.connect = mock.AsyncMock(side_effect=lambda: steps.append("telegram"))
+        tg.is_user_authorized = mock.AsyncMock(return_value=True)
+        tg.disconnect = mock.AsyncMock(side_effect=lambda: steps.append("left with %s saved" % len(tg.saved)))
+
+        async def run(app):
+            steps.append("run")
+            app.paused = True
+            await asyncio.Event().wait()
+
+        with mock.patch.object(t, "CLOUD", True), mock.patch.object(t.App, "run", run), \
+                mock.patch.object(t.urllib.request, "urlopen", visit), \
+                mock.patch.object(t, "TelegramClient", lambda *a, **k: tg), \
+                mock.patch.object(t, "start_dashboard", lambda *a: steps.append("dashboard")), \
+                mock.patch.dict(os.environ, {"TG_API_ID": "1", "TG_API_HASH": "h", "EXPORTED": datetime.now(t.IST).isoformat(),
+                                             "RENDER_EXTERNAL_HOSTNAME": "x.onrender.com"}):
+            task = asyncio.create_task(t.start("grp", None, "k"))
+            async with asyncio.timeout(15):
+                while "run" not in steps:
+                    await asyncio.sleep(0)
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        self.assertEqual(steps, ["dashboard"] + ["visit"] * 4 + ["telegram", "run", "left with 1 saved"])
+        saved = json.loads(await tg.saved[1].download_media(file=bytes))
+        self.assertTrue(saved["pending"]["paused"])
+
+
 class RenderTests(Base):
     def setUp(self):
         super().setUp()
@@ -585,6 +784,7 @@ class RenderTests(Base):
 
     async def test_render_without_a_disk_does_not_start(self):
         with mock.patch.object(t, "CLOUD", True), mock.patch.dict(os.environ, {"DATA_DIR": self.dir}), \
+                mock.patch.object(t, "NO_DISK", False), \
                 self.assertRaisesRegex(SystemExit, "no disk"):
             t.main()
 

@@ -6,8 +6,9 @@ RUN apt-get update \
 WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
-# Optional: much faster Telegram downloads. The app also works without it.
+# Telegram downloads need a fast decryption library: cryptg, or else OpenSSL.
 RUN pip install --no-cache-dir --only-binary=:all: cryptg || echo "cryptg is not available"
+RUN python -c "from telethon.crypto import aes, libssl; assert aes.cryptg or libssl.decrypt_ige, 'no fast decryption'"
 COPY tg_to_youtube.py dashboard.html ./
 ENV PYTHONUNBUFFERED=1 PYTHONUTF8=1
 CMD ["python", "tg_to_youtube.py"]

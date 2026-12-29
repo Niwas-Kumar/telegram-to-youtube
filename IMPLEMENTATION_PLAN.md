@@ -92,7 +92,7 @@ Requirement 4 matters most: a duplicate on a public channel can't be quietly und
 | Disk nearly full | Pause downloads |
 
 **Render**
-- `DEPLOY_RENDER.md` explains the move. The dashboard there needs a password; history and queue are on a disk.
+- `DEPLOY_RENDER.md` explains the move. The dashboard there needs a password. On the free plan the history and queue are kept in the owner's Telegram Saved Messages. They are saved before an upload can finish, and after a restart YouTube is asked whether an interrupted upload had arrived.
 
 ## Steps
 
