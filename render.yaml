@@ -1,0 +1,16 @@
+# Render reads this file when you choose New > Blueprint.
+services:
+  - type: web
+    name: telegram-to-youtube
+    runtime: docker
+    region: singapore
+    plan: starter          # a free service sleeps and forgets its history, so it cannot be used
+    numInstances: 1        # never more: two copies would publish everything twice
+    healthCheckPath: /health
+    disk:
+      name: data
+      mountPath: /data
+      sizeGB: 10
+    envVars:
+      - key: DATA_DIR
+        value: /data

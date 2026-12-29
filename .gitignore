@@ -1,0 +1,12 @@
+# Nothing is published unless it is listed here. The logins must never be on GitHub.
+*
+!.gitignore
+!.dockerignore
+!Dockerfile
+!render.yaml
+!requirements.txt
+!tg_to_youtube.py
+!dashboard.html
+!test_tg_to_youtube.py
+!IMPLEMENTATION_PLAN.md
+!DEPLOY_RENDER.md
