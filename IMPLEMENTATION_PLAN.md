@@ -116,7 +116,7 @@ Requirement 4 matters most: a duplicate on a public channel can't be quietly und
 
 3. Edit the settings at the top of `tg_to_youtube.py`: `CHANNEL_HANDLE`, `TOPICS`, `BASE_HASHTAGS`.
 4. Run `python tg_to_youtube.py` and log in to both services once.
-5. Check the first upload in YouTube Studio, then set `PRIVACY = "public"`.
+5. New uploads are public (`PRIVACY`). Check the first ones in YouTube Studio.
 6. `python tg_to_youtube.py --status` shows the queue and the next titles without connecting to anything.
    `python tg_to_youtube.py --retry-failed` puts failed videos back in the queue.
 

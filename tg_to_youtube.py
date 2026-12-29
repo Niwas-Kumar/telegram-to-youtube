@@ -69,7 +69,7 @@ from telethon.sessions import SQLiteSession, StringSession
 
 # ---------------------------------------------------------------- settings
 
-PRIVACY = "private"        # check the first uploads, then change to "public"
+PRIVACY = "public"         # or "private" or "unlisted"
 SLOTS = ["00:00", "06:00", "09:00", "12:00", "15:00", "18:00", "21:00"]  # IST
 MAX_PER_DAY = 7
 SLOT_GRACE_MINUTES = 60    # how late a slot may still be used
@@ -116,7 +116,7 @@ TOPICS = {
 # Videos that carry the name of another channel are never uploaded. Google AI looks for them.
 SKIP_OTHER_CHANNELS = True   # logo, watermark, news ticker, @handle, credit or spoken "this is ..."
 SKIP_MICROPHONE_LOGOS = True  # also when the name is only on a reporter's microphone
-OWN_CHANNELS = ["jan suraaj", "jan suraj", "जन सुराज"]  # these names are allowed
+OWN_CHANNELS = ["jan suraaj", "jan suraj", "जन सुराज", "baat bihar ki", "बात बिहार की"]  # these names are allowed
 
 # Google AI (Gemini) listens to each video, looks at pictures from it, checks it for other
 # channels and writes the title, description, hashtags and thumbnail words. It needs a Gemini
@@ -1458,9 +1458,11 @@ class App:
         log.info("Published (%s of %s today): %s -> %s",
                  self.uploads_on(day), MAX_PER_DAY, title, link)
         got = response.get("status", {}).get("privacyStatus", PRIVACY)
+        self.problems.pop("Privacy", None)
         if got != PRIVACY:
-            log.warning("YouTube made this video %s, not %s. The Google Cloud project "
-                        "probably still needs YouTube's API audit.", got, PRIVACY)
+            self.problems["Privacy"] = (f"YouTube made the last video {got}, not {PRIVACY}. The Google Cloud "
+                                        "project probably still needs YouTube's API audit.")
+            log.warning(self.problems["Privacy"])
 
     async def run_slot(self, day, slot):
         """Fill one slot. Returns False if it should be tried again soon."""

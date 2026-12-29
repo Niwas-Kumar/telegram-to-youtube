@@ -317,6 +317,14 @@ class UploadTests(Base):
         self.assertEqual(self.yt.videos[0]["data"], b"x" * 600_000)
         self.assertEqual(self.yt.videos[0]["meta"]["snippet"]["categoryId"], "25")  # News & Politics
 
+    async def test_videos_are_public_and_a_locked_one_is_reported(self):
+        app = await self.filled(FakeMessage(1, "One"), FakeMessage(2, "Two"))
+        await self.slot(app)
+        self.assertEqual(self.yt.videos[0]["meta"]["status"]["privacyStatus"], "public")
+        self.assertNotIn("Privacy", app.problems)
+        app.record(app.queue[0], "2026-01-01", "09:00", "Two", {"id": "x", "status": {"privacyStatus": "private"}})
+        self.assertIn("audit", app.dashboard_state()["problems"]["Privacy"])
+
     async def test_recovers_from_server_and_network_errors(self):
         app = await self.filled(FakeMessage(1, "a", data=os.urandom(900_000)))
         self.yt.fail = [("start", (503, "backendError")), ("chunk", (500, "x")),
@@ -527,6 +535,8 @@ class RuleTests(Base):
             ("ANEWS BIHAR", "microphone"), ("Jan  Suraaj Official", "picture"), ("जन सुराज", "picture"),
             ("Live Cities", "picture"), ("", "picture"), ("Live Cities", "speech")]]
         self.assertEqual(t.other_channels(found), ["ANEWS BIHAR", "Live Cities", "unknown channel"])
+        for own in ("BaatBiharKii", "Baat Bihar Ki", "बात बिहार की"):
+            self.assertEqual(t.other_channels([{"name": own, "where": "picture"}]), [])
         with mock.patch.object(t, "SKIP_MICROPHONE_LOGOS", False):
             self.assertEqual(t.other_channels(found), ["Live Cities", "unknown channel"])
 
